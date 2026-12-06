@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Stimulator S1</title>
+<style>
+  :root { --bg:#111; --fg:#eee; --dim:#888; --g:#2ecc71; --y:#f1c40f; --r:#e74c3c; --c:#3ab0ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:520px; margin:auto; padding:12px; }
+  button { font-size:18px; padding:14px 8px; border:0; border-radius:10px; background:#2a2a2a; color:var(--fg); width:100%; }
+  button:active { filter:brightness(1.4); }
+  button:disabled { opacity:.35; }
+  .row { display:grid; gap:8px; margin:8px 0; }
+  .c2 { grid-template-columns:1fr 1fr; } .c3 { grid-template-columns:1fr 1fr 1fr; } .c5 { grid-template-columns:repeat(5,1fr); } .c7 { grid-template-columns:repeat(7,1fr); }
+  #connect { background:var(--c); color:#000; font-weight:600; }
+  #start { background:var(--g); color:#000; font-weight:700; font-size:22px; }
+  #stop  { background:var(--r); color:#fff; font-weight:700; font-size:22px; }
+  .pcl.sel, .pwb.sel { background:var(--fg); color:#000; font-weight:700; }
+  .panel { background:#1b1b1b; border-radius:12px; padding:12px; margin:8px 0; transition:background .05s; }
+  .panel.flash { background:#fff; color:#000; }
+  #state { font-size:28px; font-weight:700; }
+  #pcl { font-size:56px; font-weight:700; line-height:1; }
+  .small { color:var(--dim); font-size:14px; }
+  .kv { display:flex; justify-content:space-between; font-size:18px; margin-top:6px; }
+  input { font-size:18px; width:100%; padding:12px; border-radius:10px; border:0; background:#2a2a2a; color:var(--fg); }
+  #log { font-family:monospace; font-size:12px; color:var(--dim); white-space:pre-wrap; max-height:120px; overflow:auto; }
+</style>
+</head>
+<body>
+<main>
+  <div class="row"><button id="connect">Connect</button></div>
+
+  <div class="panel" id="panel">
+    <div id="state">DISCONNECTED</div>
+    <div><span id="pcl">---</span> ms &nbsp;<span id="bpm" class="small"></span></div>
+    <div class="kv"><span>Beats</span><span id="beats">-</span></div>
+    <div class="kv"><span>Battery</span><span id="bat">-</span></div>
+    <div class="kv"><span>Pulse (GPIO5)</span><span id="pw">-</span></div>
+  </div>
+
+  <div class="row c2">
+    <button id="start" data-cmd="start">START</button>
+    <button id="stop" data-cmd="stop">STOP (standby)</button>
+  </div>
+
+  <div class="small">Cycle length (ms)</div>
+  <div class="row c5" id="pclGrid"></div>
+  <div class="row c2">
+    <button data-cmd="slower">Slower (+PCL)</button>
+    <button data-cmd="faster">Faster (-PCL)</button>
+  </div>
+
+  <div class="small">Pulse width (ms)</div>
+  <div class="row c7" id="pwGrid"></div>
+
+  <div class="row"><button data-cmd="reset">Reset beat count</button></div>
+
+  <div id="log"></div>
+</main>
+<script>
+const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const RX  = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';  // write to device
+const TX  = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';  // notifications from device
+const PCLS = [700,650,600,550,500,475,450,425,400,375,350,325,300,275,250];
+let dev = null, rx = null, lastBeats = -1, rxBuf = '';
+const $ = id => document.getElementById(id);
+const log = t => { const l = $('log'); l.textContent = (t + '\n' + l.textContent).slice(0, 2000); };
+
+const grid = $('pclGrid');
+PCLS.forEach(p => { const b = document.createElement('button'); b.textContent = p; b.className = 'pcl';
+  b.dataset.cmd = 'PCL ' + p;   /* understood by both firmware versions */ grid.appendChild(b); });
+
+const pwGrid = $('pwGrid');
+['2.0','2.5','3.0','3.5','4.0','4.5','5.0'].forEach(w => { const b = document.createElement('button'); b.textContent = w;
+  b.className = 'pwb'; b.dataset.cmd = 'PW ' + w; pwGrid.appendChild(b); });
+
+document.querySelectorAll('button[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
+$('connect').onclick = connect;
+setEnabled(false);
+
+function setEnabled(on) {
+  document.querySelectorAll('button[data-cmd]').forEach(b => b.disabled = !on);
+  $('connect').textContent = on ? 'Disconnect' : 'Connect';
+}
+
+async function connect() {
+  if (dev && dev.gatt.connected) { dev.gatt.disconnect(); return; }
+  if (!navigator.bluetooth) { alert('Web Bluetooth not available. Use Chrome on Android/PC, or Bluefy on iPhone.'); return; }
+  try {
+    dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'Stimulator' }], optionalServices: [NUS] });
+    dev.addEventListener('gattserverdisconnected', onDisc);
+    const srv = await dev.gatt.connect();
+    const svc = await srv.getPrimaryService(NUS);
+    rx = await svc.getCharacteristic(RX);
+    const tx = await svc.getCharacteristic(TX);
+    await tx.startNotifications();
+    tx.addEventListener('characteristicvaluechanged', e => onData(new TextDecoder().decode(e.target.value)));
+    setEnabled(true);
+    log('connected: ' + dev.name);
+    send('status');
+  } catch (e) { log('ERR ' + e.message); }
+}
+
+function onDisc() { setEnabled(false); $('state').textContent = 'DISCONNECTED'; $('state').style.color = ''; log('disconnected'); }
+
+let queue = Promise.resolve();
+function send(cmd) {
+  if (!rx) return;
+  queue = queue.then(() => rx.writeValue(new TextEncoder().encode(cmd + '\n')))
+               .then(() => log('> ' + cmd)).catch(e => log('ERR ' + e.message));
+}
+
+function onData(txt) {
+  rxBuf += txt;
+  let i;
+  while ((i = rxBuf.indexOf('\n')) >= 0) { const line = rxBuf.slice(0, i).trim(); rxBuf = rxBuf.slice(i + 1); if (line) parse(line); }
+}
+
+function parse(line) {
+  // two firmware formats are accepted:
+  //   S,<STANDBY|PACING>,<pcl>,<beats>,<bat %>,<bat V>,<mAh left>,<pulse ms>
+  //   STATE=PACING PCL=700 BEATS=48 BAT=97 MAH=2910 V=4.18 PW=2.0
+  let st, pcl, beats, bat, v, mah, pw;
+  if (line.startsWith('S,')) {
+    [, st, pcl, beats, bat, v, mah, pw] = line.split(',');
+  } else if (line.startsWith('STATE=')) {
+    const k = {};
+    line.split(/\s+/).forEach(p => { const i = p.indexOf('='); if (i > 0) k[p.slice(0, i)] = p.slice(i + 1); });
+    st = k.STATE; pcl = k.PCL; beats = k.BEATS; bat = k.BAT; v = k.V; mah = k.MAH ?? '?'; pw = k.PW;
+  } else { log(line); return; }
+  $('state').textContent = st;
+  $('state').style.color = st === 'PACING' ? 'var(--g)' : st === 'STANDBY' ? 'var(--y)' : 'var(--dim)';
+  $('pcl').textContent = pcl;
+  $('bpm').textContent = Math.round(60000 / pcl) + ' bpm';
+  $('beats').textContent = beats;
+  $('bat').textContent = bat + '%  ~' + mah + ' mAh  (' + v + ' V)';
+  if (!pw) pw = '2.0';   // firmware without adjustable width: fixed 2 ms
+  {
+    $('pw').textContent = pw + ' ms';
+    document.querySelectorAll('.pwb').forEach(b => b.classList.toggle('sel', parseFloat(b.textContent) === parseFloat(pw)));
+  }
+  document.querySelectorAll('.pcl').forEach(b => b.classList.toggle('sel', b.textContent === pcl));
+  const nb = parseInt(beats);
+  if (st === 'PACING' && nb > lastBeats && lastBeats >= 0) {
+    const p = $('panel'); p.classList.add('flash'); setTimeout(() => p.classList.remove('flash'), 70);
+  }
+  lastBeats = nb;
+}
+</script>
+</body>
+</html>
