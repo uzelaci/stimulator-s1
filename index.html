@@ -13,18 +13,19 @@
   button:active { filter:brightness(1.4); }
   button:disabled { opacity:.35; }
   .row { display:grid; gap:8px; margin:8px 0; }
-  .c2 { grid-template-columns:1fr 1fr; } .c3 { grid-template-columns:1fr 1fr 1fr; } .c5 { grid-template-columns:repeat(5,1fr); } .c7 { grid-template-columns:repeat(7,1fr); }
+  .c2 { grid-template-columns:1fr 1fr; } .c3 { grid-template-columns:1fr 1fr 1fr; }
+  .c5 { grid-template-columns:repeat(5,1fr); } .c7 { grid-template-columns:repeat(7,1fr); }
   #connect { background:var(--c); color:#000; font-weight:600; }
   #start { background:var(--g); color:#000; font-weight:700; font-size:22px; }
   #stop  { background:var(--r); color:#fff; font-weight:700; font-size:22px; }
-  .pcl.sel, .pwb.sel { background:var(--fg); color:#000; font-weight:700; }
+  .sel { background:var(--fg) !important; color:#000 !important; font-weight:700; }
   .panel { background:#1b1b1b; border-radius:12px; padding:12px; margin:8px 0; transition:background .05s; }
   .panel.flash { background:#fff; color:#000; }
   #state { font-size:28px; font-weight:700; }
   #pcl { font-size:56px; font-weight:700; line-height:1; }
-  .small { color:var(--dim); font-size:14px; }
+  .small { color:var(--dim); font-size:14px; margin-top:12px; }
   .kv { display:flex; justify-content:space-between; font-size:18px; margin-top:6px; }
-  input { font-size:18px; width:100%; padding:12px; border-radius:10px; border:0; background:#2a2a2a; color:var(--fg); }
+  .hide { display:none !important; }
   #log { font-family:monospace; font-size:12px; color:var(--dim); white-space:pre-wrap; max-height:120px; overflow:auto; }
 </style>
 </head>
@@ -35,9 +36,15 @@
   <div class="panel" id="panel">
     <div id="state">DISCONNECTED</div>
     <div><span id="pcl">---</span> ms &nbsp;<span id="bpm" class="small"></span></div>
-    <div class="kv"><span>Beats</span><span id="beats">-</span></div>
+    <div class="kv"><span id="beatsLbl">Beats</span><span id="beats">-</span></div>
+    <div class="kv s1s2only hide"><span>Protocol</span><span id="proto">-</span></div>
     <div class="kv"><span>Battery</span><span id="bat">-</span></div>
     <div class="kv"><span>Pulse (GPIO5)</span><span id="pw">-</span></div>
+  </div>
+
+  <div class="row c2">
+    <button id="modePace" data-cmd="mode pace">Pacing</button>
+    <button id="modeS1S2" data-cmd="mode s1s2">S1-S2</button>
   </div>
 
   <div class="row c2">
@@ -45,17 +52,29 @@
     <button id="stop" data-cmd="stop">STOP (standby)</button>
   </div>
 
-  <div class="small">Cycle length (ms)</div>
+  <div class="small" id="pclLbl">Cycle length (ms)</div>
   <div class="row c5" id="pclGrid"></div>
-  <div class="row c2">
+  <div class="row c2 paceonly">
     <button data-cmd="slower">Slower (+PCL)</button>
     <button data-cmd="faster">Faster (-PCL)</button>
+  </div>
+
+  <div class="s1s2only hide">
+    <div class="small">Number of S1 pulses</div>
+    <div class="row c3" id="cntGrid"></div>
+    <div class="small">S2 coupling interval (ms)</div>
+    <div class="row c5" id="s2Grid"></div>
+    <div class="row c3">
+      <button data-cmd="s2longer">S2 +</button>
+      <button data-cmd="s2shorter">S2 &minus;</button>
+      <button id="autoBtn">Auto S2 &minus;: ?</button>
+    </div>
   </div>
 
   <div class="small">Pulse width (ms)</div>
   <div class="row c7" id="pwGrid"></div>
 
-  <div class="row"><button data-cmd="reset">Reset beat count</button></div>
+  <div class="row paceonly"><button data-cmd="reset">Reset beat count</button></div>
 
   <div id="log"></div>
 </main>
@@ -64,24 +83,29 @@ const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const RX  = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';  // write to device
 const TX  = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';  // notifications from device
 const PCLS = [700,650,600,550,500,475,450,425,400,375,350,325,300,275,250];
-let dev = null, rx = null, lastBeats = -1, rxBuf = '';
+const S2S  = [400,375,350,325,300,290,280,270,260,250,240,230,220,210,200,190,180,170,160,150];
+const PWS  = ['2.0','2.5','3.0','3.5','4.0','4.5','5.0'];
+const CNTS = [8, 10, 12];
+let dev = null, rx = null, lastBeats = -1, rxBuf = '', autoOn = true;
 const $ = id => document.getElementById(id);
 const log = t => { const l = $('log'); l.textContent = (t + '\n' + l.textContent).slice(0, 2000); };
 
-const grid = $('pclGrid');
-PCLS.forEach(p => { const b = document.createElement('button'); b.textContent = p; b.className = 'pcl';
-  b.dataset.cmd = 'PCL ' + p;   /* understood by both firmware versions */ grid.appendChild(b); });
-
-const pwGrid = $('pwGrid');
-['2.0','2.5','3.0','3.5','4.0','4.5','5.0'].forEach(w => { const b = document.createElement('button'); b.textContent = w;
-  b.className = 'pwb'; b.dataset.cmd = 'PW ' + w; pwGrid.appendChild(b); });
+function makeGrid(id, values, cls, cmd) {
+  values.forEach(v => { const b = document.createElement('button'); b.textContent = v; b.className = cls;
+    b.dataset.cmd = cmd + ' ' + v; $(id).appendChild(b); });
+}
+makeGrid('pclGrid', PCLS, 'pcl', 'PCL');     /* "PCL 600": understood by all firmware versions */
+makeGrid('pwGrid',  PWS,  'pwb', 'PW');
+makeGrid('cntGrid', CNTS, 'cnt', 'count');
+makeGrid('s2Grid',  S2S,  's2b', 's2');
 
 document.querySelectorAll('button[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
+$('autoBtn').onclick = () => send('auto ' + (autoOn ? 0 : 1));
 $('connect').onclick = connect;
 setEnabled(false);
 
 function setEnabled(on) {
-  document.querySelectorAll('button[data-cmd]').forEach(b => b.disabled = !on);
+  document.querySelectorAll('button[data-cmd], #autoBtn').forEach(b => b.disabled = !on);
   $('connect').textContent = on ? 'Disconnect' : 'Connect';
 }
 
@@ -118,32 +142,57 @@ function onData(txt) {
   while ((i = rxBuf.indexOf('\n')) >= 0) { const line = rxBuf.slice(0, i).trim(); rxBuf = rxBuf.slice(i + 1); if (line) parse(line); }
 }
 
+function mark(cls, value) {
+  document.querySelectorAll('.' + cls).forEach(b => b.classList.toggle('sel', parseFloat(b.textContent) === parseFloat(value)));
+}
+
 function parse(line) {
-  // two firmware formats are accepted:
-  //   S,<STANDBY|PACING>,<pcl>,<beats>,<bat %>,<bat V>,<mAh left>,<pulse ms>
-  //   STATE=PACING PCL=700 BEATS=48 BAT=97 MAH=2910 V=4.18 PW=2.0
-  let st, pcl, beats, bat, v, mah, pw;
+  // firmware formats accepted:
+  //   S,<STANDBY|PACING>,<pcl>,<beats>,<bat %>,<bat V>,<mAh>,<pw>,<PACE|S1S2>,<S1 count>,<S2 ms>,<auto>
+  //   (older builds send fewer fields, or STATE=PACING PCL=700 BEATS=48 BAT=97 MAH=2910 V=4.18 PW=2.0)
+  let st, pcl, beats, bat, v, mah, pw, mode, cnt, s2, auto;
   if (line.startsWith('S,')) {
-    [, st, pcl, beats, bat, v, mah, pw] = line.split(',');
+    [, st, pcl, beats, bat, v, mah, pw, mode, cnt, s2, auto] = line.split(',');
   } else if (line.startsWith('STATE=')) {
     const k = {};
     line.split(/\s+/).forEach(p => { const i = p.indexOf('='); if (i > 0) k[p.slice(0, i)] = p.slice(i + 1); });
     st = k.STATE; pcl = k.PCL; beats = k.BEATS; bat = k.BAT; v = k.V; mah = k.MAH ?? '?'; pw = k.PW;
   } else { log(line); return; }
-  $('state').textContent = st;
-  $('state').style.color = st === 'PACING' ? 'var(--g)' : st === 'STANDBY' ? 'var(--y)' : 'var(--dim)';
+  if (!pw) pw = '2.0';                       // firmware without adjustable width: fixed 2 ms
+  const s1s2 = mode === 'S1S2';
+  const running = st === 'PACING';
+  cnt = parseInt(cnt); const nb = parseInt(beats);
+
+  document.querySelectorAll('.s1s2only').forEach(e => e.classList.toggle('hide', !s1s2));
+  document.querySelectorAll('.paceonly').forEach(e => e.classList.toggle('hide', s1s2));
+  $('modePace').classList.toggle('sel', !s1s2);
+  $('modeS1S2').classList.toggle('sel', s1s2);
+  $('modeS1S2').classList.toggle('hide', !mode);       // older firmware has no S1-S2
+  $('modePace').classList.toggle('hide', !mode);
+  $('start').textContent = s1s2 ? 'DELIVER S1-S2' : 'START';
+  $('pclLbl').textContent = s1s2 ? 'S1 cycle length (ms)' : 'Cycle length (ms)';
+
+  $('state').textContent = s1s2 ? (running ? 'S1-S2 RUNNING' : 'S1-S2 READY') : st;
+  $('state').style.color = running ? 'var(--g)' : 'var(--y)';
   $('pcl').textContent = pcl;
   $('bpm').textContent = Math.round(60000 / pcl) + ' bpm';
-  $('beats').textContent = beats;
-  $('bat').textContent = bat + '%  ~' + mah + ' mAh  (' + v + ' V)';
-  if (!pw) pw = '2.0';   // firmware without adjustable width: fixed 2 ms
-  {
-    $('pw').textContent = pw + ' ms';
-    document.querySelectorAll('.pwb').forEach(b => b.classList.toggle('sel', parseFloat(b.textContent) === parseFloat(pw)));
+  if (s1s2) {
+    $('beatsLbl').textContent = 'Run';
+    $('beats').textContent = !running ? 'ready' : (nb <= cnt ? 'S1 ' + nb + ' / ' + cnt : 'S2');
+    $('proto').textContent = cnt + ' x ' + pcl + ' ms, S2 ' + s2 + ' ms';
+    autoOn = auto === '1';
+    $('autoBtn').textContent = 'Auto S2 −: ' + (autoOn ? 'ON' : 'OFF');
+    $('autoBtn').classList.toggle('sel', autoOn);
+    mark('cnt', cnt); mark('s2b', s2);
+  } else {
+    $('beatsLbl').textContent = 'Beats';
+    $('beats').textContent = beats;
   }
-  document.querySelectorAll('.pcl').forEach(b => b.classList.toggle('sel', b.textContent === pcl));
-  const nb = parseInt(beats);
-  if (st === 'PACING' && nb > lastBeats && lastBeats >= 0) {
+  $('bat').textContent = bat + '%  ~' + mah + ' mAh  (' + v + ' V)';
+  $('pw').textContent = pw + ' ms';
+  mark('pwb', pw); mark('pcl', pcl);
+
+  if (running && nb > lastBeats && lastBeats >= 0) {
     const p = $('panel'); p.classList.add('flash'); setTimeout(() => p.classList.remove('flash'), 70);
   }
   lastBeats = nb;
